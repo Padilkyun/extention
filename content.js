@@ -193,7 +193,11 @@
       '[role="checkbox"]',
       '[role="radio"]',
       '[role="combobox"]',
-      '[contenteditable="true"]'
+      '[role="searchbox"]',
+      '[role="tab"]',
+      '[role="switch"]',
+      '[contenteditable="true"]',
+      '[contenteditable="plaintext-only"]'
     ].join(',');
 
     const candidates = Array.from(document.querySelectorAll(selector)).filter((el) => {
@@ -254,12 +258,16 @@
       elements.push(entry);
     }
 
+    const scrollY = Math.round(window.scrollY);
+    const scrollHeight = document.documentElement.scrollHeight;
+    const viewportHeight = window.innerHeight;
     return {
       title: document.title,
       url: window.location.href,
-      scrollY: Math.round(window.scrollY),
-      scrollHeight: document.documentElement.scrollHeight,
-      viewportHeight: window.innerHeight,
+      scrollY,
+      scrollHeight,
+      viewportHeight,
+      hasMoreContent: (scrollY + viewportHeight) < (scrollHeight - 50),
       elementCount: elements.length,
       elements
     };
@@ -389,18 +397,33 @@
 
     const nextValue = clearFirst ? text : `${el.value || el.textContent || ''}${text}`;
 
-    // Dispatch beforeinput so frameworks that use it (masked inputs, validators) fire first
-    try {
-      el.dispatchEvent(new InputEvent('beforeinput', {
-        bubbles: true, cancelable: true,
-        inputType: clearFirst ? 'insertReplacementText' : 'insertText',
-        data: text
-      }));
-    } catch { /* older browsers may not support InputEvent constructor */ }
+    // For contenteditable, execCommand works better on some editors; fallback to direct set.
+    const isEditable = el.isContentEditable;
+    if (isEditable && clearFirst) {
+      try {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        document.execCommand('insertText', false, text);
+      } catch {
+        setNativeValue(el, nextValue);
+      }
+    } else {
+      // Dispatch beforeinput so frameworks that use it (masked inputs, validators) fire first
+      try {
+        el.dispatchEvent(new InputEvent('beforeinput', {
+          bubbles: true, cancelable: true,
+          inputType: clearFirst ? 'insertReplacementText' : 'insertText',
+          data: text
+        }));
+      } catch { /* older browsers may not support InputEvent constructor */ }
 
-    setNativeValue(el, nextValue);
+      setNativeValue(el, nextValue);
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    }
 
-    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
 
     if (pressEnter) {
@@ -422,10 +445,16 @@
       }
     }
 
-    // Dispatch blur so onBlur validation handlers fire (e.g. required field checks)
-    el.dispatchEvent(new Event('blur', { bubbles: true }));
+    // Note: do not auto-blur here; blur can dismiss autocomplete dropdowns that the agent needs to see/click.
+    // Validation on blur will run when the agent clicks another element or submits.
 
-    return { ok: true, typedId: id, valueLength: nextValue.length, pressEnter };
+    return {
+      ok: true,
+      typedId: id,
+      valueLength: nextValue.length,
+      pressEnter,
+      currentValue: (el.value ?? el.textContent ?? '').slice(0, 120)
+    };
   }
 
   function selectOption(id, value) {
