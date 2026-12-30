@@ -985,6 +985,7 @@ async function runAutomationLoop({
   const systemContent =
     `${settings.systemPrompt}\n\n` +
     `You are an autonomous browser automation agent. Accomplish the user's goal step by step using the provided tools.\n` +
+    `IMPORTANT: Never claim completion in plain text. Use tools to act and verify. Only finish by calling finish_task after evidence is visible in page state/result.\n` +
     `EXECUTION CONTRACT:\n` +
     `- Goal: solve only the user's stated goal. Do not add unrelated actions.\n` +
     `- Definition of done: stop only when the requested page/action result is directly verified, or after clearly determining that the task is blocked.\n` +
@@ -1121,6 +1122,7 @@ async function runAutomationLoop({
   emitAutomationEvent({ status: 'started', goal, maxSteps, plan });
   const automationActionHistory = [];
   const progressLedger = [];
+  let prematureFinalReplies = 0;
 
   for (let step = 1; step <= maxSteps; step++) {
     if (signal.aborted) {
@@ -1183,21 +1185,52 @@ async function runAutomationLoop({
       }
     }
 
-    // If model replied with plain text and no tool calls, treat as final answer
+    // If model replied with plain text and no tool calls, require it to finish explicitly via tool.
     if (calls.length === 0) {
-      const finalMsg = response.content || 'Otomatisasi selesai.';
-      emitAutomationEvent({ status: 'completed', step, summary: finalMsg });
-      if (currentOrigin) {
+      const text = String(response.content || '').trim();
+      const looksLikeClaimedCompletion = /\b(selesai|done|completed|berhasil|success)\b|sudah (?:saya )?(?:isi|diisi|kirim|dikirim|submit|terkirim|selesaikan)|form (?:telah|sudah) (?:diisi|dikirim|disubmit|selesai)/i.test(text) && !/tidak\s+berhasil|belum\s+berhasil|gagal/i.test(text);
+      prematureFinalReplies++;
+
+      // If it clearly reports a blocker/missing info and hasn't acted much, allow it to stop.
+      const looksLikeBlocker = /tidak bisa|cannot|can't|gagal|blocked|butuh|perlu|missing|required|captcha|otp|verifikasi|login dulu/i.test(text);
+            const hasActions = automationActionHistory.some((sig) => {
         try {
-          await rememberAutomationOutcome({ goal, origin: currentOrigin, summary: finalMsg });
-        } catch (err) {
-          emitAutomationEvent({
-            status: 'memory_error',
-            message: `Memori otomatisasi gagal disimpan: ${err?.message || String(err)}`
-          });
-        }
+          const a = JSON.parse(sig);
+          return a?.name && !['get_page_state', 'extract_data', 'extract_table', 'wait'].includes(a.name);
+        } catch { return false; }
+      });
+      if (looksLikeBlocker && !looksLikeClaimedCompletion) {
+        const finalMsg = text || 'Otomatisasi terhenti karena ada kendala.';
+        emitAutomationEvent({ status: 'limit_reached', step, summary: finalMsg });
+        return { ok: true, completed: false, limitReached: true, blocked: true, summary: finalMsg, steps: step };
       }
-      return { ok: true, summary: finalMsg, steps: step };
+
+      if (prematureFinalReplies <= 2) {
+        emitAutomationEvent({
+          status: 'observed',
+          step,
+          tool: 'model',
+          result: { warning: 'Model returned plain text without tool call; requesting explicit finish_task or next action.' }
+        });
+        messages.push({
+          role: 'assistant',
+          content: response.content || ''
+        });
+        messages.push({
+          role: 'user',
+          content:
+            `Do not finish with plain text. Continue the task now. ` +
+            `If the goal is completed, call finish_task with a summary that includes concrete evidence from the latest page state (URL/title/success text/field values). ` +
+            (looksLikeClaimedCompletion
+              ? `You claimed completion, but no completion was verified by tool evidence. Verify on the live page first.`
+              : `If not completed, perform the next required tool action.`)
+        });
+        continue;
+      }
+
+      const finalMsg = text || 'Otomatisasi selesai tanpa bukti verifikasi yang cukup.';
+      emitAutomationEvent({ status: 'limit_reached', step, summary: finalMsg });
+      return { ok: true, completed: false, limitReached: true, summary: finalMsg, steps: step };
     }
 
     // Append assistant message to history
@@ -1316,6 +1349,32 @@ async function runAutomationLoop({
       });
 
       if (call.name === 'finish_task') {
+        // Guard: do not allow "done" claims before any real action was taken.
+        const hasMeaningfulAction = automationActionHistory.some((sig) => {
+          try {
+            const a = JSON.parse(sig);
+            return a?.name && !['get_page_state', 'extract_data', 'extract_table', 'wait', 'finish_task'].includes(a.name);
+          } catch {
+            return false;
+          }
+        });
+        const claimedSummary = String(result?.summary || call.arguments?.summary || '');
+        const claimsDone = /selesai|done|completed|berhasil|submitted|terkirim|sudah diisi|sudah dikirim/i.test(claimedSummary);
+        if (claimsDone && !hasMeaningfulAction) {
+          const blockResult = {
+            error: 'finish_task blocked: no meaningful action has been executed yet.',
+            instruction: 'Inspect the page, perform the required form actions (type/select/click), verify the result, then call finish_task with concrete evidence.'
+          };
+          emitAutomationEvent({ status: 'observed', step, tool: 'finish_task', result: blockResult });
+          if (!useFallback && response.toolCalls?.length > 0) {
+            messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(blockResult) });
+          } else {
+            messages.push({ role: 'user', content: `Tool "finish_task" result:\n${JSON.stringify(blockResult)}` });
+          }
+          progressLedger.push('finish_task blocked: no meaningful action yet');
+          continue;
+        }
+
         // Guard: if the plan lists sources, check that all were visited before allowing finish.
         if (Array.isArray(plan?.sources) && plan.sources.length > 1) {
           const visitedUrls = automationActionHistory
