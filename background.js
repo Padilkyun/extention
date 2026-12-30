@@ -379,21 +379,24 @@ function buildFallbackToolsPrompt() {
   );
 }
 
-function compactPageState(state, maxElements = 80) {
+function compactPageState(state, maxElements = 90) {
   if (!state || !Array.isArray(state.elements)) return state;
   const priority = (element) => {
     const label = String(element?.text || element?.placeholder || '').toLowerCase();
     const type = String(element?.type || '').toLowerCase();
+    const tag = String(element?.tag || '').toLowerCase();
     let p = 0;
-    if (/apply|lamar|kirim lamaran/.test(label)) p += 100;
-    else if (/submit|send|kirim/.test(label) || type === 'submit') p += 80;
-    else if (/register|daftar|sign.?up|login|masuk|sign.?in|confirm|konfirmasi|checkout|bayar/.test(label)) p += 65;
-    else if (/continue|next|berikutnya|selanjutnya|lanjut/.test(label)) p += 50;
-    else if (/save|simpan|update|perbarui|finish|selesai/.test(label)) p += 40;
+    if (/apply|lamar|kirim lamaran/.test(label)) p += 120;
+    else if (/submit|send|kirim/.test(label) || type === 'submit') p += 90;
+    else if (/register|daftar|sign.?up|login|masuk|sign.?in|confirm|konfirmasi|checkout|bayar/.test(label)) p += 70;
+    else if (/continue|next|berikutnya|selanjutnya|lanjut/.test(label)) p += 55;
+    else if (/save|simpan|update|perbarui|finish|selesai/.test(label)) p += 45;
+    else if (/search|cari|filter/.test(label) || type === 'search') p += 35;
     // Keep all form inputs visible
-    if (['input', 'textarea', 'select'].includes(element?.tag)) p += 10;
-    if (element?.required) p += 5;
-    if (element?.invalid) p += 15; // Always show invalid fields
+    if (['input', 'textarea', 'select'].includes(tag)) p += 20;
+    if (element?.required) p += 10;
+    if (element?.invalid) p += 25; // Always show invalid fields
+    if (element?.checked === false && (type === 'checkbox' || type === 'radio')) p += 5;
     return p;
   };
   const elements = state.elements
@@ -452,9 +455,9 @@ function compactAutomationMessages(messages, useFallback) {
   for (let index = 2; index < messages.length; index++) {
     if (isAutomationToolMessage(messages[index], useFallback)) toolTurns.push(index);
   }
-  if (toolTurns.length <= 4) return;
+  if (toolTurns.length <= 5) return;
 
-  const cutAt = toolTurns[toolTurns.length - 4];
+  const cutAt = toolTurns[toolTurns.length - 5];
   const earlierHistory = messages
     .slice(2, cutAt)
     .map(summarizeAutomationMessage)
@@ -467,6 +470,25 @@ function compactAutomationMessages(messages, useFallback) {
     content:
       `Compact memory of earlier actions (verify against the live page):\n${earlierHistory}`
   });
+}
+
+function sanitizeAutomationPlan(plan, goal='') {
+  if (!plan || typeof plan !== 'object') return plan;
+  const goalLooksLikeDirectAction = /isi|fill|form|daftar|register|login|masuk|sign.?in|sign.?up|submit|kirim|checkout|bayar|apply|lamar|klik|click|pilih|select|ketik|type|tulis|unggah|upload/i.test(goal);
+  const planLooksLikeResearch = Array.isArray(plan?.sources) && plan.sources.length > 1;
+  if (!goalLooksLikeDirectAction || !planLooksLikeResearch) return plan;
+  return {
+    ...plan,
+    sources: [],
+    phases: Array.isArray(plan?.phases) && plan.phases.length
+      ? plan.phases.filter((p) => /form|fill|submit|click|type|select|verify|login|register|apply|field|input/i.test(`${p.phase} ${p.intent} ${(p.key_actions||[]).join(' ')}`)).slice(0, 4)
+      : [
+          { phase: 'Inspect page', intent: 'Identify relevant fields/buttons on current page', key_actions: ['get_page_state'] },
+          { phase: 'Fill/act', intent: 'Fill required fields or perform requested actions', key_actions: ['type_text', 'select_option', 'click_element'] },
+          { phase: 'Verify', intent: 'Verify result and complete or report blocker', key_actions: ['get_page_state', 'finish_task'] }
+        ],
+    stop_condition: plan?.stop_condition || 'Requested action is completed and verified on the live page, or a concrete blocker is found.'
+  };
 }
 
 function stableAutomationValue(value) {
@@ -491,6 +513,14 @@ function automationActionSignature(call) {
 
 function countRecentAutomationActions(actionHistory, signature) {
   return actionHistory.slice(-8).filter((item) => item === signature).length;
+}
+
+function isNavigationAction(name, result) {
+  if (name === 'navigate_to' || name === 'manage_tabs') return true;
+  if (name === 'click_element') {
+    return Boolean(result?.verification?.openedNewTab || result?.verification?.navigated);
+  }
+  return false;
 }
 
 // Tools that are always safe to repeat — they read state without side effects.
@@ -518,22 +548,66 @@ async function executeAutomationTool(name, args = {}) {
       const tab = await resolveAutomationTab(args);
       const tabsBefore = await chrome.tabs.query({ windowId: tab.windowId });
       const tabIdsBefore = new Set(tabsBefore.map((item) => item.id));
-      const res = await sendToTab(tab.id, { type: 'CLICK_ELEMENT', id: args.id });
-      // Wait longer for SPA async rendering (AJAX form submit, modal open, etc.)
-      await new Promise((r) => setTimeout(r, 600));
+      const beforeUrl = tab.url || '';
+      let res;
+      try {
+        res = await sendToTab(tab.id, { type: 'CLICK_ELEMENT', id: args.id });
+      } catch (err) {
+        // Click may have triggered navigation and destroyed the content script context.
+        const maybeTab = await chrome.tabs.get(tab.id).catch(() => null);
+        if (maybeTab) {
+          await waitForTabLoad(maybeTab.id, 8000).catch(() => null);
+          try {
+            const state = await sendToTab(maybeTab.id, { type: 'GET_PAGE_STATE' });
+            return {
+              ok: true,
+              clickedId: args.id,
+              note: `Click likely triggered navigation; recovered page state. (${err?.message || 'context lost'})`,
+              verification: {
+                tabId: maybeTab.id,
+                openedNewTab: false,
+                navigated: (maybeTab.url || '') !== beforeUrl,
+                title: state.title,
+                url: state.url,
+                elementCount: state.elementCount,
+                pageState: compactPageState(state)
+              }
+            };
+          } catch {}
+        }
+        throw err;
+      }
+      // Wait for SPA async rendering / navigation
+      await new Promise((r) => setTimeout(r, 700));
       if (res?.error) return res;
+
+      // If click caused same-tab navigation, wait for load.
+      const tabAfterClick = await chrome.tabs.get(tab.id).catch(() => null);
+      if (tabAfterClick && tabAfterClick.status !== 'complete') {
+        await waitForTabLoad(tab.id, 12000).catch(() => null);
+      }
+
       const tabsAfter = await chrome.tabs.query({ windowId: tab.windowId });
       const newTabs = tabsAfter.filter((item) => !tabIdsBefore.has(item.id));
       const openedTab = newTabs.find((item) => item.active) || newTabs[0];
-      const targetTab = openedTab || tab;
-      const updatedTab = await chrome.tabs.get(targetTab.id);
-      if (updatedTab.status !== 'complete') await waitForTabLoad(updatedTab.id);
-      const state = await sendToTab(targetTab.id, { type: 'GET_PAGE_STATE' });
+      const targetTab = openedTab || (await chrome.tabs.get(tab.id).catch(() => tab));
+      const updatedTab = await chrome.tabs.get(targetTab.id).catch(() => targetTab);
+      if (updatedTab.status !== 'complete') await waitForTabLoad(updatedTab.id, 12000).catch(() => null);
+      await new Promise((r) => setTimeout(r, 250));
+      let state;
+      try {
+        state = await sendToTab(targetTab.id, { type: 'GET_PAGE_STATE' });
+      } catch (err) {
+        // Retry once after navigation settles
+        await waitForTabLoad(targetTab.id, 8000).catch(() => null);
+        state = await sendToTab(targetTab.id, { type: 'GET_PAGE_STATE' });
+      }
       return {
         ...res,
         verification: {
           tabId: targetTab.id,
           openedNewTab: Boolean(openedTab),
+          navigated: (updatedTab.url || '') !== beforeUrl,
           title: state.title,
           url: state.url,
           elementCount: state.elementCount,
@@ -551,9 +625,18 @@ async function executeAutomationTool(name, args = {}) {
         pressEnter: Boolean(args.pressEnter)
       });
       if (res?.error) return res;
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 350));
       const state = await sendToTab(tab.id, { type: 'GET_PAGE_STATE' });
-      return { ...res, verification: { tabId: tab.id, title: state.title, url: state.url, elementCount: state.elementCount } };
+      return {
+        ...res,
+        verification: {
+          tabId: tab.id,
+          title: state.title,
+          url: state.url,
+          elementCount: state.elementCount,
+          pageState: compactPageState(state)
+        }
+      };
     }
     case 'select_option': {
       const tab = await resolveAutomationTab(args);
@@ -563,8 +646,18 @@ async function executeAutomationTool(name, args = {}) {
         value: args.value ?? ''
       });
       if (res?.error) return res;
+      await new Promise((r) => setTimeout(r, 250));
       const state = await sendToTab(tab.id, { type: 'GET_PAGE_STATE' });
-      return { ...res, verification: { tabId: tab.id, title: state.title, url: state.url, elementCount: state.elementCount } };
+      return {
+        ...res,
+        verification: {
+          tabId: tab.id,
+          title: state.title,
+          url: state.url,
+          elementCount: state.elementCount,
+          pageState: compactPageState(state)
+        }
+      };
     }
     case 'scroll_page': {
       const tab = await resolveAutomationTab(args);
@@ -899,17 +992,16 @@ async function runAutomationLoop({
     `- Stop discipline: call finish_task immediately when done or blocked; do not perform extra inspection after completion.\n` +
     `- Page discipline: get_page_state is a read-only inspection — call it freely after any navigation, click, or scroll. It never counts as a repeated wasted action.\n` +
     `- Repeat discipline: a repeated action is only a problem when the page state did NOT change. If the page changed (new URL, new elements, more scroll), repeating extract_data or get_page_state is correct progress.\n` +
-    `- Multi-source discipline: if the EXECUTION PLAN lists multiple SOURCES, you MUST visit every source before writing the document.\n` +
-    `  - Work through sources in the listed order. After finishing one source, navigate_to the next source URL.\n` +
-    `  - Track which sources are done in your progress ledger. Do NOT call create_document or finish_task until all sources are visited.\n` +
+    `- Multi-source discipline: only follow multiple sources when the EXECUTION PLAN explicitly lists SOURCES to visit. If no sources are listed, stay on the current/relevant page and solve the task there.\n` +
+    `  - When sources are listed: work through them in order, track which are done, and do NOT call create_document or finish_task until all are visited or clearly blocked.\n` +
     `  - If a source is unreachable or has no relevant data, note it and move to the next one — do not stop.\n` +
-    `- Data collection discipline: for each source, collect items like this:\n` +
-    `  1. navigate_to the source URL.\n` +
+    `- Data collection discipline (for research/collection tasks):\n` +
+    `  1. navigate_to the source URL when needed.\n` +
     `  2. extract_data to get visible items.\n` +
     `  3. scroll_page down → extract_data again. Repeat until hasMoreContent:false.\n` +
     `  4. If pagination exists (Next button / page numbers), click through all pages.\n` +
-    `  5. Move to the next source and repeat.\n` +
-    `  6. After ALL sources done: call create_document once with all combined results.\n` +
+    `  5. Move to the next source and repeat (only if sources were planned).\n` +
+    `  6. After ALL required sources done: call create_document once with all combined results when file output is requested.\n` +
     `- Output discipline: if the goal mentions saving, writing to a file, .txt, .csv, or any document format, you MUST call create_document with ALL collected content BEFORE calling finish_task. Never call finish_task claiming a file was saved unless create_document returned ok:true.\n` +
     `- Memory discipline: use prior automation memory only as a hint; always verify against the live page.\n` +
     `- Multi-tab discipline: use tabId for every cross-tab action.\n` +
@@ -924,6 +1016,7 @@ async function runAutomationLoop({
     `  8. For multi-step forms/wizards: treat each step as its own fill-verify-submit cycle. After clicking Next/Continue, call get_page_state to confirm the next step loaded.\n` +
     `  9. For autocomplete/suggestion fields: after type_text, check verification.pageState for new dropdown items (role=option or similar). If suggestions appear, click_element on the correct one.\n` +
     `  10. Never invent values for required fields you do not have — report exactly what information is missing.\n` +
+    `- Evidence discipline: before finish_task, mention the concrete evidence from page state (URL/title/success text/field values/errors) that proves completion or blockage.\n` +
     `- Data discipline: for batch tasks, process records one at a time and stop on missing required fields instead of guessing.\n` +
     (/jobstreet|apply(?:ing)? for (?:a )?job|job application|apply job|lamar kerja|melamar kerja/i.test(goal)
       ? `JOB APPLICATION WORKFLOW:\n` +
@@ -967,6 +1060,8 @@ async function runAutomationLoop({
       }
     }
   }
+
+  plan = sanitizeAutomationPlan(plan, goal);
 
   if (plan) {
     emitAutomationEvent({ status: 'plan_ready', plan });
@@ -1137,12 +1232,18 @@ async function runAutomationLoop({
       if (repeatCount >= 2 && call.name !== 'wait' && !ALWAYS_ALLOW_REPEAT.has(call.name)) {
         const loopMessage =
           `Aksi "${call.name}" dengan argument yang sama sudah dilakukan ${repeatCount} kali tanpa bukti progres baru. ` +
-          `Aksi ini kali ini tidak dijalankan ulang. Evaluasi hasil dan state halaman, lalu lanjutkan dengan langkah yang dapat memajukan goal.`;
+          `Aksi ini dilewati. Evaluasi state halaman terbaru, lalu ambil langkah berbeda yang memajukan goal.`;
+        let liveState = null;
+        try {
+          const tab = await resolveAutomationTab(call.arguments || {});
+          liveState = compactPageState(await sendToTab(tab.id, { type: 'GET_PAGE_STATE' }));
+        } catch {}
         const loopResult = {
           error: 'Repeated action was not executed because no progress was observed.',
           repeatCount,
           evaluateRequired: true,
-          instruction: 'Inspect the latest evidence and live page state, determine what remains, then choose a different or meaningfully adjusted action. Continue the task; do not finish just because repetition was detected.'
+          instruction: 'Use the live page state below. Choose a different action, different target element, or different strategy. Do not repeat the same failed action.',
+          livePageState: liveState
         };
         emitAutomationEvent({ status: 'observed', step, tool: call.name, result: loopResult });
 
@@ -1160,7 +1261,7 @@ async function runAutomationLoop({
         }
 
         progressLedger.push(
-          `no progress: repeated ${call.name} with same arguments; retry skipped and live state must be evaluated before next action`
+          `no progress: repeated ${call.name} with same arguments; retry skipped and fresh live state provided`
         );
         emitAutomationEvent({ status: 'loop_evaluating', step, summary: loopMessage });
         continue;
@@ -1585,13 +1686,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             initialPageState = await sendToTab(activeTab.id, { type: 'GET_PAGE_STATE' });
           }
         } catch { /* ignore */ }
-        const plan = await buildAutomationPlan({
+        const plan = sanitizeAutomationPlan(await buildAutomationPlan({
           goal: message.goal,
           initialPageState,
           ocrContext: typeof message.ocrContext === 'string' ? message.ocrContext.slice(0, 1500) : '',
           pdfContext: typeof message.pdfContext === 'string' ? message.pdfContext.slice(0, 1500) : '',
           chatContext: Array.isArray(message.chatContext) ? message.chatContext.slice(-4) : []
-        });
+        }), message.goal || '');
         sendResponse({ ok: true, plan });
         break;
       }
