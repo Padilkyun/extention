@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="description" content="Sample knowledge page for TabPilot AI automated tests." />
+  <title>TabPilot Test Fixture Page</title>
+</head>
+<body>
+  <main>
+    <h1>Automation Test Portal</h1>
+    <h2>Interactive Controls</h2>
+    <p>This page contains structured knowledge about custom OpenAI models and browser automation.</p>
+    <img id="ocrFixture" src="/tests/ocr-fixture.svg" alt="OCR fixture text" width="160" height="80" />
+    <form id="testForm">
+      <input id="searchInput" type="text" placeholder="Search query..." />
+      <select id="modelSelect">
+        <option value="gpt-4o-mini">GPT-4o Mini</option>
+        <option value="qwen2.5:14b">Qwen 2.5 14B</option>
+      </select>
+      <button id="submitBtn" type="button">Run Action</button>
+    </form>
+    <a id="docsLink" href="https://example.com/docs">Read Documentation</a>
+    <div id="clickOutput">idle</div>
+  </main>
+
+  <pre id="test-results">RUNNING</pre>
+
+  <script>
+    // Minimal chrome.runtime mock so content.js can register its listener in browser test mode
+    const registeredListeners = [];
+    window.chrome = {
+      runtime: {
+        onMessage: {
+          addListener(fn) {
+            registeredListeners.push(fn);
+          }
+        }
+      }
+    };
+    document.getElementById('submitBtn').addEventListener('click', () => {
+      const val = document.getElementById('searchInput').value;
+      const sel = document.getElementById('modelSelect').value;
+      document.getElementById('clickOutput').textContent = `clicked:${val}:${sel}`;
+    });
+  </script>
+  <script src="/content.js"></script>
+  <script type="module">
+    import {
+      normalizeBaseUrl,
+      chatCompletion,
+      parseFallbackToolCall,
+      fetchModels,
+      testConnection
+    } from '/lib/openai-client.js';
+    import { runLocalOcr } from '/lib/ocr-engine.js';
+    import { stripReasoningTags } from '/lib/chat-response.js';
+
+    const results = [];
+    function assert(condition, message) {
+      if (!condition) throw new Error(message || 'Assertion failed');
+    }
+    async function runTest(name, fn) {
+      try {
+        await fn();
+        results.push({ name, ok: true });
+      } catch (err) {
+        results.push({ name, ok: false, error: err?.message || String(err) });
+      }
+    }
+
+    function sendToContent(msg) {
+      return new Promise((resolve) => {
+        const listener = registeredListeners[0];
+        listener(msg, {}, (resp) => resolve(resp));
+      });
+    }
+
+    const baseUrl = `${window.location.origin}/v1`;
+
+    await runTest('openai-client: normalizeBaseUrl strips trailing slashes', async () => {
+      assert(normalizeBaseUrl('http://localhost:11434/v1///') === 'http://localhost:11434/v1');
+    });
+
+    await runTest('openai-client: fetchModels returns custom model list', async () => {
+      const models = await fetchModels({ baseUrl, apiKey: 'test-key-123' });
+      assert(Array.isArray(models) && models.includes('qwen2.5:14b'), 'Expected qwen2.5:14b in models');
+      assert(models.includes('custom-gpt-4o'), 'Expected custom-gpt-4o in models');
+    });
+
+    await runTest('openai-client: testConnection succeeds against mock API', async () => {
+      const res = await testConnection({ baseUrl, apiKey: 'test-key-123', model: 'custom-gpt-4o' });
+      assert(res.ok === true && res.reply.includes('OK'), `Unexpected reply: ${res.reply}`);
+    });
+
+    await runTest('openai-client: chatCompletion sends custom model and handles native tool_calls', async () => {
+      const res = await chatCompletion({
+        settings: { baseUrl, apiKey: 'test-key-123', model: 'qwen2.5:14b', toolMode: 'native' },
+        messages: [{ role: 'user', content: 'TRIGGER_TOOL' }],
+        tools: [{ type: 'function', function: { name: 'get_page_state', parameters: { type: 'object', properties: {} } } }]
+      });
+      assert(res.toolCalls.length === 1, 'Expected 1 native tool call');
+      assert(res.toolCalls[0].function.name === 'get_page_state');
+    });
+
+    await runTest('openai-client: chatCompletion surfaces HTTP 401 error clearly', async () => {
+      let threw = false;
+      try {
+        await chatCompletion({
+          settings: { baseUrl, apiKey: 'bad-key', model: 'custom-gpt-4o' },
+          messages: [{ role: 'user', content: 'hello' }]
+        });
+      } catch (err) {
+        threw = err.message.includes('HTTP 401');
+      }
+      assert(threw, 'Expected HTTP 401 error');
+    });
+
+    await runTest('openai-client: parseFallbackToolCall extracts fenced and raw JSON', async () => {
+      const fenced = parseFallbackToolCall('Thinking...\n```json\n{"tool": "click_element", "arguments": {"id": 4}}\n```');
+      assert(fenced && fenced.name === 'click_element' && fenced.arguments.id === 4);
+      const raw = parseFallbackToolCall('{"tool": "finish_task", "arguments": {"summary": "done"}}');
+      assert(raw && raw.name === 'finish_task' && raw.arguments.summary === 'done');
+    });
+
+    await runTest('openai-client: handles SSE stream response without crashing', async () => {
+      const res = await chatCompletion({
+        settings: { baseUrl, apiKey: 'test-key-123', model: 'custom-gpt-4o' },
+        messages: [{ role: 'user', content: 'TRIGGER_SSE' }]
+      });
+      assert(res.content === 'OK SSE', `Expected "OK SSE", got "${res.content}"`);
+    });
+
+    await runTest('openai-client: handles concatenated/trailing JSON without position error', async () => {
+      const res = await chatCompletion({
+        settings: { baseUrl, apiKey: 'test-key-123', model: 'custom-gpt-4o' },
+        messages: [{ role: 'user', content: 'TRIGGER_TRAILING' }]
+      });
+      assert(res.content === 'OK TRAILING', `Expected "OK TRAILING", got "${res.content}"`);
+    });
+
+    await runTest('chat-response: hides complete and incomplete think blocks', async () => {
+      assert(
+        stripReasoningTags('<think>private reasoning</think>\nRelevant answer') === 'Relevant answer'
+      );
+      assert(stripReasoningTags('Answer\n<think>unfinished reasoning') === 'Answer');
+      assert(stripReasoningTags('A normal answer') === 'A normal answer');
+    });
+
+    await runTest('ocr-engine: runs browser-native OCR locally when available', async () => {
+      const originalDetector = window.TextDetector;
+      const canvas = document.createElement('canvas');
+      canvas.width = 2;
+      canvas.height = 2;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      window.TextDetector = class {
+        async detect() {
+          return [{ rawValue: 'recognized locally' }];
+        }
+      };
+      try {
+        const result = await runLocalOcr(blob);
+        assert(result.text === 'recognized locally');
+        assert(result.engine === 'Browser Native TextDetector');
+      } finally {
+        if (originalDetector === undefined) delete window.TextDetector;
+        else window.TextDetector = originalDetector;
+      }
+    });
+
+    await runTest('ocr-engine: configures the bundled local Tesseract worker', async () => {
+      const originalTesseract = window.Tesseract;
+      const blob = new Blob(['test image']);
+      window.Tesseract = {
+        async createWorker(language, oem, options, config) {
+          assert(language === 'eng' && oem === 1);
+          assert(typeof options.logger === 'function');
+          assert(config.workerPath === '/lib/ocr/worker.min.js');
+          assert(config.corePath === '/lib/ocr/tesseract-core-lstm.wasm.js');
+          assert(config.langPath === '/lib/ocr/');
+          assert(config.workerBlobURL === false);
+          return {
+            async recognize() {
+              return { data: { text: 'recognized by local Tesseract', confidence: 90 } };
+            }
+          };
+        }
+      };
+      try {
+        const result = await runLocalOcr(blob, { preferTesseract: true });
+        assert(result.text === 'recognized by local Tesseract');
+        assert(result.engine === 'Local Tesseract WASM');
+        assert(result.confidence === 90);
+      } finally {
+        if (originalTesseract === undefined) delete window.Tesseract;
+        else window.Tesseract = originalTesseract;
+      }
+    });
+
+    await runTest('pdf-knowledge: loads the bundled PDF.js parser', async () => {
+      const { extractPdfKnowledge } = await import('/lib/pdf-knowledge.js');
+      assert(typeof extractPdfKnowledge === 'function');
+    });
+
+    await runTest('content.js: PING and EXTRACT_KNOWLEDGE extract title, headings, and body text', async () => {
+      const ping = await sendToContent({ type: 'PING' });
+      assert(ping.ok === true);
+      const knowledge = await sendToContent({ type: 'EXTRACT_KNOWLEDGE', maxChars: 5000 });
+      assert(knowledge.title === 'TabPilot Test Fixture Page');
+      assert(knowledge.headings.includes('Automation Test Portal'));
+      assert(knowledge.text.includes('custom OpenAI models'));
+    });
+
+    await runTest('content.js: EXTRACT_VISIBLE_IMAGES returns visible web images only', async () => {
+      const result = await sendToContent({ type: 'EXTRACT_VISIBLE_IMAGES', maxImages: 4 });
+      const fixture = result.images.find((image) => image.src.endsWith('/tests/ocr-fixture.svg'));
+      assert(fixture, 'Expected visible OCR fixture image');
+      assert(fixture.label === 'OCR fixture text');
+      assert(!result.images.some((image) => image.src.startsWith('data:')));
+    });
+
+    await runTest('content.js: GET_PAGE_STATE indexes interactive elements and TYPE_TEXT/SELECT_OPTION/CLICK_ELEMENT work', async () => {
+      const state = await sendToContent({ type: 'GET_PAGE_STATE' });
+      assert(state.elementCount >= 4, `Expected >=4 elements, got ${state.elementCount}`);
+      const inputEl = state.elements.find((e) => e.tag === 'input');
+      const selectEl = state.elements.find((e) => e.tag === 'select');
+      const btnEl = state.elements.find((e) => e.tag === 'button');
+      assert(inputEl && selectEl && btnEl, 'Missing indexed input, select, or button');
+
+      const typeRes = await sendToContent({ type: 'TYPE_TEXT', id: inputEl.id, text: 'hello world', clearFirst: true, pressEnter: false });
+      assert(typeRes.ok === true);
+
+      const selRes = await sendToContent({ type: 'SELECT_OPTION', id: selectEl.id, value: 'qwen2.5:14b' });
+      assert(selRes.ok === true && selRes.value === 'qwen2.5:14b');
+
+      const clickRes = await sendToContent({ type: 'CLICK_ELEMENT', id: btnEl.id });
+      assert(clickRes.ok === true);
+      assert(document.getElementById('clickOutput').textContent === 'clicked:hello world:qwen2.5:14b');
+    });
+
+    await runTest('content.js: invalid element ID returns descriptive error', async () => {
+      const errRes = await sendToContent({ type: 'CLICK_ELEMENT', id: 99999 });
+      assert(errRes.error && errRes.error.includes('not found'));
+    });
+
+    const passed = results.filter((r) => r.ok).length;
+    const failed = results.filter((r) => !r.ok).length;
+    document.getElementById('test-results').textContent = JSON.stringify({ passed, failed, results }, null, 2);
+  </script>
+</body>
+</html>

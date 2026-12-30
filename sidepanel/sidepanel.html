@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TabPilot AI</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <img src="../icons/icon48.png" alt="TabPilot AI" class="brand-icon" />
+        <div class="brand-text">
+          <h1>TabPilot AI</h1>
+          <button type="button" id="activeModelBadge" class="model-badge" title="Klik untuk mengatur API dan model">
+            gpt-4o-mini
+          </button>
+        </div>
+      </div>
+      <nav class="tab-nav" role="tablist">
+        <button class="nav-btn active" data-tab="chat" role="tab">Chat</button>
+        <button class="nav-btn" data-tab="automate" role="tab">Otomatisasi</button>
+        <button class="nav-btn" data-tab="tasks" role="tab">Tugas</button>
+        <button class="nav-btn" data-tab="settings" role="tab">Pengaturan</button>
+      </nav>
+    </header>
+
+    <!-- CHAT TAB -->
+    <section id="tab-chat" class="tab-panel active">
+      <div class="context-bar">
+        <label class="toggle-label">
+          <input type="checkbox" id="includeTabContext" checked />
+          <span>Konteks Tab</span>
+        </label>
+        <div class="context-actions">
+          <button id="selectTabsBtn" class="btn-ghost btn-xs" title="Pilih tab yang terbuka">Tab (Aktif)</button>
+          <button id="refreshContextBtn" class="btn-ghost btn-xs" title="Lihat konteks yang berhasil dibaca">Periksa</button>
+          <button id="clearChatBtn" class="btn-ghost btn-xs" title="Hapus percakapan">Bersihkan</button>
+        </div>
+      </div>
+      <div id="chatContextNotice" class="context-notice hidden" role="status" aria-live="polite"></div>
+
+      <!-- Multi-tab picker card drawer -->
+      <div id="tabPickerDrawer" class="drawer hidden">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Pilih Tab</span>
+            <button id="closeTabPickerBtn" class="btn-ghost btn-xs">Selesai</button>
+          </div>
+          <div id="tabPickerList" class="card-body tab-picker-list"></div>
+        </div>
+      </div>
+
+      <!-- Knowledge preview card drawer -->
+      <div id="knowledgePreviewDrawer" class="drawer hidden">
+        <div class="card">
+          <div class="card-header">
+            <span id="knowledgePreviewMeta" class="card-title">Konteks Tab</span>
+            <button id="closeKnowledgePreviewBtn" class="btn-ghost btn-xs">Tutup</button>
+          </div>
+          <div class="card-body">
+            <pre id="knowledgePreviewText" class="knowledge-preview"></pre>
+          </div>
+        </div>
+      </div>
+
+      <div id="chatMessages" class="chat-messages">
+        <div class="empty-state card" id="chatEmptyState">
+          <div class="card-body">
+            <p class="empty-title">Tanya tentang halaman yang sedang dibuka</p>
+            <p class="empty-sub">Minta ringkasan, cari informasi penting, atau susun data menjadi tabel.</p>
+            <div class="quick-chips">
+              <button class="chip" data-prompt="Ringkas poin-poin utama halaman ini dalam bentuk daftar.">Ringkas halaman</button>
+              <button class="chip" data-prompt="Susun informasi penting dari halaman ini menjadi tabel yang rapi.">Buat tabel</button>
+              <button class="chip" data-prompt="Apa kesimpulan dan hal penting dari halaman ini?">Poin penting</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <form id="chatForm" class="composer">
+        <textarea
+          id="chatInput"
+          rows="2"
+          placeholder="Tanyakan sesuatu tentang halaman ini..."
+          required
+        ></textarea>
+        <button type="submit" id="chatSendBtn" class="btn-primary">Kirim</button>
+        <button type="button" id="chatAutomateBtn" class="btn-secondary">Jalankan otomatis</button>
+      </form>
+    </section>
+
+    <!-- AUTOMATE TAB -->
+    <section id="tab-automate" class="tab-panel">
+      <div class="panel-scroll">
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Tujuan Otomatisasi</span>
+            <span id="autoStatusBadge" class="badge badge-idle">Siap</span>
+          </div>
+          <div class="card-body stack-sm">
+            <textarea
+              id="autoGoalInput"
+              rows="3"
+              placeholder="Contoh: Cari informasi tentang Manifest V3 di situs ini, lalu rangkum tiga hasil teratas."
+            ></textarea>
+            <div class="auto-btn-row">
+              <button id="runAutoBtn" class="btn-primary">Mulai Otomatisasi</button>
+              <button id="stopAutoBtn" class="btn-danger hidden">Hentikan</button>
+              <button id="saveGoalAsTaskBtn" class="btn-secondary">Simpan sebagai Tugas</button>
+            </div>
+            <span class="hint">Konteks percakapan ikut digunakan. Minta dokumen Markdown, TXT, atau CSV untuk diunduh.</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <span class="card-title">Memori Otomatisasi</span>
+            <button id="clearAutomationMemoryBtn" class="btn-ghost btn-xs">Hapus</button>
+          </div>
+          <div class="card-body">
+            <div id="automationMemoryStatus" class="hint">
+              Tujuan dan ringkasan singkat disimpan di perangkat ini untuk membantu tugas serupa di situs yang sama. Isi lengkap halaman dan kunci API tidak disimpan.
+            </div>
+          </div>
+        </div>
+
+        <div class="card log-card">
+          <div class="card-header">
+            <span class="card-title">Log Proses</span>
+            <button id="clearAutoLogBtn" class="btn-ghost btn-xs">Bersihkan</button>
+          </div>
+          <div id="autoLog" class="card-body auto-log">
+            <div class="empty-inline">
+              Tulis tugas di atas. Proses dan hasil setiap langkah akan muncul di sini.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TASKS TAB -->
+    <section id="tab-tasks" class="tab-panel">
+      <div class="tasks-toolbar">
+        <span class="section-title">Tugas Tersimpan</span>
+        <button id="newTaskBtn" class="btn-primary btn-xs">+ Tugas Baru</button>
+      </div>
+
+      <form id="taskForm" class="card task-form hidden">
+        <div class="card-header">
+          <span class="card-title">Detail Tugas</span>
+          <button type="button" id="cancelTaskBtn" class="btn-ghost btn-xs">Batal</button>
+        </div>
+        <div class="card-body stack-sm">
+          <input type="hidden" id="editingTaskId" />
+          <input type="text" id="taskTitleInput" placeholder="Nama tugas, misalnya: Ambil tabel harga" required />
+          <textarea id="taskPromptInput" rows="3" placeholder="Jelaskan tindakan yang perlu dilakukan..." required></textarea>
+          <div class="task-form-actions">
+            <button type="submit" class="btn-primary btn-xs">Simpan Tugas</button>
+          </div>
+        </div>
+      </form>
+
+      <div id="tasksList" class="tasks-list"></div>
+    </section>
+
+    <!-- SETTINGS (CUSTOM OPENAI API & MODEL) TAB -->
+    <section id="tab-settings" class="tab-panel">
+      <form id="settingsForm" class="settings-shell">
+        <div class="settings-scroll">
+          <!-- Card 1: API Connection (Base URL, API Key, Custom Model) -->
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Koneksi API &amp; Model</span>
+              <span class="badge badge-info">Kompatibel OpenAI</span>
+            </div>
+            <div class="card-body stack-md">
+              <div class="field">
+                <label for="baseUrlInput">URL Dasar API</label>
+                <input type="url" id="baseUrlInput" placeholder="https://api.openai.com/v1" required />
+              </div>
+
+              <div class="field">
+                <label for="apiKeyInput">Kunci API <span class="hint">(opsional untuk model lokal)</span></label>
+                <div class="input-with-btn">
+                  <input type="password" id="apiKeyInput" placeholder="sk-..." autocomplete="off" />
+                  <button type="button" id="toggleKeyBtn" class="btn-ghost btn-xs">Tampilkan</button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="modelInput">Nama Model</label>
+                <div class="input-with-btn">
+                  <input
+                    type="text"
+                    id="modelInput"
+                    list="modelsDatalist"
+                    placeholder="Contoh: gpt-4o-mini, deepseek-chat, qwen2.5:14b"
+                    required
+                  />
+                  <button type="button" id="fetchModelsBtn" class="btn-secondary btn-xs">Muat</button>
+                </div>
+                <datalist id="modelsDatalist"></datalist>
+              </div>
+
+              <div class="preset-row">
+                <span class="field-label">Pengaturan Cepat</span>
+                <div class="preset-pills">
+                  <button type="button" class="pill" data-url="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
+                  <button type="button" class="pill" data-url="http://localhost:11434/v1" data-model="qwen2.5:7b">Ollama</button>
+                  <button type="button" class="pill" data-url="https://openrouter.ai/api/v1" data-model="openai/gpt-4o-mini">OpenRouter</button>
+                  <button type="button" class="pill" data-url="http://localhost:1234/v1" data-model="local-model">LM Studio</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="settingsStatus" class="status-banner hidden"></div>
+          <div id="connectionDiagCard" class="card hidden">
+            <div class="card-header">
+              <span class="card-title">Diagnostik Koneksi</span>
+              <span id="diagStatusBadge" class="badge badge-ok">Siap</span>
+            </div>
+            <div class="card-body no-pad">
+              <table class="data-table">
+                <tbody id="diagTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Card 2: Parameters & Behavior -->
+          <div class="card">
+            <div class="card-header">
+              <span class="card-title">Parameter &amp; Perilaku Otomatisasi</span>
+            </div>
+            <div class="card-body stack-md">
+              <div class="field-grid">
+                <div class="field">
+                  <label for="temperatureInput">Temperatur</label>
+                  <input type="number" id="temperatureInput" min="0" max="2" step="0.1" value="0.3" />
+                </div>
+                <div class="field">
+                  <label for="maxTokensInput">Batas Token</label>
+                  <input type="number" id="maxTokensInput" min="64" max="32768" step="64" value="2048" />
+                </div>
+                <div class="field">
+                  <label for="maxStepsInput">Batas Langkah (Safety Ceiling)</label>
+                  <input type="number" id="maxStepsInput" min="1" max="300" step="1" value="60" />
+                  <span class="hint">Otomatisasi berhenti lewat kondisi selesai, bukan batas ini. Angka ini hanya penjaga keamanan. Default 60 sudah cukup untuk hampir semua tugas.</span>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="toolModeSelect">Mode Alat Otomatisasi</label>
+                <select id="toolModeSelect">
+                  <option value="native">OpenAI Tools (Disarankan)</option>
+                  <option value="json_fallback">JSON Fallback (Untuk model khusus/lokal)</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label for="systemPromptInput">Instruksi Sistem</label>
+                <textarea id="systemPromptInput" rows="3"></textarea>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-footer">
+          <button type="submit" class="btn-primary">Simpan Pengaturan</button>
+          <button type="button" id="testConnBtn" class="btn-secondary">Uji Koneksi</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
